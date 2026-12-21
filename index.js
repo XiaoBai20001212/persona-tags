@@ -1,7 +1,7 @@
 /**
  * Persona Tags — SillyTavern 第三方扩展
  * 功能：给 User 人设打标签 + 按标签搜索/筛选人设 + 按绑定关系筛选
- * 零 import，通过 SillyTavern.getContext() 访问全局 API
+ * 通过 SillyTavern.getContext() 访问全局 API（按需动态加载 personas.js 同步原生人设状态）
  */
 
 jQuery(async () => {
@@ -268,39 +268,12 @@ jQuery(async () => {
 
         let changed = false;
         for (const avatarId of Object.keys(settings.tagMap)) {
-            // 在服务器列表中 OR 在 personas 中 → 有效（兼容新建但缓存未刷新的情况）
-            // 孤儿条目（已删但 personas 未清理）由 purgeOrphanedSTEntries 先清掉 personas，
-            // 之后这里自然也会清掉 tagMap
+            // 在服务器列表中 OR 在 personas 中 → 有效（兼容新建未刷新及部分恢复缺头像文件的场景）
             const inServer = serverAvatarSet && serverAvatarSet.has(avatarId);
             const inPersonas = personas && (avatarId in personas);
             if (!inServer && !inPersonas) {
                 console.log(LOG, 'Purging orphaned tagMap entry:', avatarId);
                 delete settings.tagMap[avatarId];
-                changed = true;
-            }
-        }
-        if (changed) saveSettings();
-    }
-
-    /**
-     * 清理 ST 自身的孤儿 persona 记录（仅在 refreshServerAvatars 之后调用，缓存保证是新鲜的）
-     * ST 删除人设后不一定清理 personas/persona_descriptions，这里替它补上
-     */
-    function purgeOrphanedSTEntries() {
-        if (!serverAvatarSet) return;
-        const ctx = SillyTavern.getContext();
-        const personas = ctx.powerUserSettings?.personas;
-        if (!personas) return;
-
-        const descriptions = ctx.powerUserSettings?.persona_descriptions;
-        let changed = false;
-        for (const avatarId of Object.keys(personas)) {
-            if (!serverAvatarSet.has(avatarId)) {
-                console.log(LOG, 'Purging orphaned ST persona entry:', avatarId);
-                delete personas[avatarId];
-                if (descriptions && avatarId in descriptions) {
-                    delete descriptions[avatarId];
-                }
                 changed = true;
             }
         }
@@ -435,11 +408,12 @@ jQuery(async () => {
                 changed = true;
             }
         }
-        // 清理排序数组内的已删人设 ID
+        // 清理排序数组内的已删人设 ID（与 purgeOrphanedEntries 一致，部分恢复缺头像时保留仍在 personas 中的排序）
+        const personas = ctx.powerUserSettings?.personas;
         if (serverAvatarSet) {
             for (const [key, arr] of Object.entries(obj)) {
                 if (!Array.isArray(arr)) continue;
-                const cleaned = arr.filter(id => serverAvatarSet.has(id));
+                const cleaned = arr.filter(id => serverAvatarSet.has(id) || (personas && (id in personas)));
                 if (cleaned.length !== arr.length) {
                     obj[key] = cleaned;
                     changed = true;
@@ -475,6 +449,7 @@ jQuery(async () => {
         if (!descriptions) return [];
         const connected = [];
         for (const [avatarId, desc] of Object.entries(descriptions)) {
+            if (serverAvatarSet && !serverAvatarSet.has(avatarId)) continue;
             const connections = desc?.connections ?? [];
             if (connections.some(c => c.type === targetType && c.id === targetId)) {
                 connected.push(avatarId);
@@ -756,7 +731,6 @@ jQuery(async () => {
             const $icon = $(this).find('i');
             $icon.addClass('fa-spin');
             const ok = await refreshServerAvatars();
-            purgeOrphanedSTEntries();
             purgeOrphanedEntries();
             if (serverAvatarList.length === 0) {
                 isOwnRender = true;
@@ -1395,53 +1369,216 @@ jQuery(async () => {
         }
     }
 
+    let personasModulePromise = null;
+    function loadPersonasModule() {
+        if (!personasModulePromise) {
+            personasModulePromise = (async () => {
+                const candidates = [];
+                try {
+                    const replaced = import.meta.url.replace(/\/scripts\/extensions\/.*$/, '/scripts/personas.js');
+                    if (replaced !== import.meta.url) candidates.push(replaced);
+                } catch { /* ignore */ }
+                candidates.push('/scripts/personas.js');
+
+                for (const url of candidates) {
+                    try {
+                        const mod = await import(url);
+                        if (mod && typeof mod.setUserAvatar === 'function') return mod;
+                    } catch { /* try next */ }
+                }
+                personasModulePromise = null;
+                return null;
+            })();
+        }
+        return personasModulePromise;
+    }
+
+    function pickReplacementPersona(ctx) {
+        if (!serverAvatarSet || serverAvatarList.length === 0) return null;
+        const chatMeta = ctx.chatMetadata || ctx.chat_metadata;
+        if (chatMeta?.persona && serverAvatarSet.has(chatMeta.persona)) {
+            return chatMeta.persona;
+        }
+        const connected = getConnectedPersonas();
+        if (Array.isArray(connected)) {
+            const firstConnected = connected.find(id => serverAvatarSet.has(id));
+            if (firstConnected) return firstConnected;
+        }
+        const defaultPersona = ctx.powerUserSettings?.default_persona;
+        if (defaultPersona && serverAvatarSet.has(defaultPersona)) {
+            return defaultPersona;
+        }
+        const personas = ctx.powerUserSettings?.personas || {};
+        const isRegistered = (id) => Object.prototype.hasOwnProperty.call(personas, id);
+        const contextList = getContextList();
+        return contextList.find(isRegistered)
+            || serverAvatarList.find(isRegistered)
+            || contextList[0]
+            || serverAvatarList[0]
+            || null;
+    }
+
+    async function switchActivePersona(avatarId, ctx, personasMod) {
+        if (!avatarId) return false;
+        if (personasMod && typeof personasMod.setUserAvatar === 'function') {
+            try {
+                await personasMod.setUserAvatar(avatarId, { toastPersonaNameChange: false, navigateToCurrent: false });
+                return true;
+            } catch (e) {
+                console.warn(LOG, 'setUserAvatar failed, falling back:', e);
+            }
+        }
+        const personas = ctx.powerUserSettings?.personas;
+        const setCmd = ctx.SlashCommandParser?.commands?.['persona-set'] || ctx.SlashCommandParser?.commands?.['persona'];
+        if (personas && Object.prototype.hasOwnProperty.call(personas, avatarId) && setCmd && typeof setCmd.callback === 'function') {
+            try {
+                await setCmd.callback({ mode: 'lookup' }, avatarId);
+                return true;
+            } catch (e) {
+                console.warn(LOG, 'Fallback persona-set failed:', e);
+            }
+        }
+        const card = Array.from(document.querySelectorAll('#user_avatar_block .avatar-container'))
+            .find(el => el.getAttribute('data-avatar-id') === avatarId);
+        if (card) {
+            card.click();
+            return true;
+        }
+        return false;
+    }
+
+    let isBatchDeleting = false;
+
     async function batchDelete() {
-        if (selectedAvatars.size === 0) return;
-        const ctx = SillyTavern.getContext();
+        if (isBatchDeleting || selectedAvatars.size === 0) return;
         const confirmed = await showBatchConfirm(
             pt('batchDeleteTitle'),
             pt('batchDeleteMsg', { count: selectedAvatars.size })
         );
-        if (!confirmed) return;
+        if (!confirmed || isBatchDeleting) return;
 
-        let deleted = 0;
-        const failed = [];
-        for (const avatarId of [...selectedAvatars]) {
-            try {
-                const resp = await fetch('/api/avatars/delete', {
-                    method: 'POST',
-                    headers: ctx.getRequestHeaders(),
-                    body: JSON.stringify({ avatar: avatarId }),
-                });
-                if (resp.ok) {
-                    if (ctx.powerUserSettings.personas) delete ctx.powerUserSettings.personas[avatarId];
-                    if (ctx.powerUserSettings.persona_descriptions) delete ctx.powerUserSettings.persona_descriptions[avatarId];
-                    selectedAvatars.delete(avatarId);
-                    deleted++;
-                } else {
-                    failed.push(ctx.powerUserSettings.personas?.[avatarId] || avatarId);
+        isBatchDeleting = true;
+        $('.persona-batch-btn-danger').addClass('persona-batch-btn-disabled');
+
+        try {
+            const ctx = SillyTavern.getContext();
+            const personasMod = await loadPersonasModule();
+            const activeBeforeDelete = (personasMod && personasMod.user_avatar) || detectCurrentPersona() || currentPersonaAvatar;
+            const chatMeta = ctx.chatMetadata || ctx.chat_metadata;
+            const personaDeletedEvent = ctx.eventTypes?.PERSONA_DELETED || ctx.event_types?.PERSONA_DELETED;
+
+            let deleted = 0;
+            let activeDeleted = false;
+            let lockStateChanged = false;
+            let chatMetadataDirty = false;
+            const deletedIds = new Set();
+            const failed = [];
+
+            for (const avatarId of [...selectedAvatars]) {
+                const personaName = ctx.powerUserSettings.personas?.[avatarId] || '';
+                try {
+                    const resp = await fetch('/api/avatars/delete', {
+                        method: 'POST',
+                        headers: ctx.getRequestHeaders(),
+                        body: JSON.stringify({ avatar: avatarId }),
+                    });
+                    if (resp.ok) {
+                        if (ctx.powerUserSettings.personas) delete ctx.powerUserSettings.personas[avatarId];
+                        if (ctx.powerUserSettings.persona_descriptions) delete ctx.powerUserSettings.persona_descriptions[avatarId];
+                        if (avatarId === ctx.powerUserSettings.default_persona) {
+                            ctx.powerUserSettings.default_persona = null;
+                            lockStateChanged = true;
+                        }
+                        if (chatMeta && avatarId === chatMeta.persona) {
+                            delete chatMeta.persona;
+                            chatMetadataDirty = true;
+                            lockStateChanged = true;
+                        }
+                        if (avatarId === activeBeforeDelete) {
+                            activeDeleted = true;
+                        }
+                        selectedAvatars.delete(avatarId);
+                        deletedIds.add(avatarId);
+                        deleted++;
+                        if (ctx.eventSource?.emit && personaDeletedEvent) {
+                            try {
+                                await ctx.eventSource.emit(personaDeletedEvent, { avatarId, name: personaName });
+                            } catch (e) {
+                                console.error(LOG, 'Error emitting PERSONA_DELETED for:', avatarId, e);
+                            }
+                        }
+                    } else {
+                        failed.push(personaName || avatarId);
+                    }
+                } catch (e) {
+                    console.error(LOG, 'Failed to delete:', avatarId, e);
+                    failed.push(personaName || avatarId);
                 }
-            } catch (e) {
-                console.error(LOG, 'Failed to delete:', avatarId, e);
-                failed.push(ctx.powerUserSettings.personas?.[avatarId] || avatarId);
             }
-        }
 
-        if (deleted > 0) {
-            saveSettings();
-            await refreshServerAvatars();
-            purgeOrphanedEntries();
-            if (currentPersonaAvatar && serverAvatarSet && !serverAvatarSet.has(currentPersonaAvatar)) {
-                currentPersonaAvatar = null;
+            if (deleted > 0) {
+                saveSettings();
+                const refreshed = await refreshServerAvatars();
+                if (!refreshed) {
+                    serverAvatarList = serverAvatarList.filter(id => !deletedIds.has(id));
+                    serverAvatarSet = new Set(serverAvatarList);
+                }
+                purgeOrphanedEntries();
+
+                const needsSwitch = activeDeleted || (currentPersonaAvatar && serverAvatarSet && !serverAvatarSet.has(currentPersonaAvatar));
+                const nextAvatar = needsSwitch ? pickReplacementPersona(ctx) : null;
+                if (needsSwitch) {
+                    currentPersonaAvatar = nextAvatar;
+                }
+
+                renderFilterArea();
+                updateViewModeInfo();
+
+                if (serverAvatarList.length === 0) {
+                    isOwnRender = true;
+                    $('#user_avatar_block').empty().append($('<div class="persona-empty-placeholder"></div>').text(pt('noPersonas')));
+                    setTimeout(() => { isOwnRender = false; }, 0);
+                    selectedAvatars.clear();
+                    batchMode = false;
+                    $('.persona-batch-mode-btn').removeClass('active');
+                    $('#persona-batch-toolbar').remove();
+                } else {
+                    applyFiltersAndRender();
+                }
+
+                if (needsSwitch && nextAvatar) {
+                    await switchActivePersona(nextAvatar, ctx, personasMod);
+                } else if ((needsSwitch || lockStateChanged) && personasMod && typeof personasMod.setPersonaDescription === 'function') {
+                    try {
+                        personasMod.setPersonaDescription();
+                    } catch (e) {
+                        console.warn(LOG, 'Failed to refresh persona UI state:', e);
+                    }
+                }
+
+                renderTagEditor(currentPersonaAvatar || detectCurrentPersona());
+                toastr.success(pt('batchDeleted', { count: deleted }));
+
+                if (chatMetadataDirty) {
+                    try {
+                        if (typeof ctx.saveMetadata === 'function') {
+                            void Promise.resolve(ctx.saveMetadata()).catch((e) => {
+                                console.error(LOG, 'Failed to save chat metadata after batch delete:', e);
+                            });
+                        } else if (typeof ctx.saveMetadataDebounced === 'function') {
+                            ctx.saveMetadataDebounced();
+                        }
+                    } catch (e) {
+                        console.error(LOG, 'Failed to save chat metadata after batch delete:', e);
+                    }
+                }
             }
-            applyFiltersAndRender();
-            renderFilterArea();
-            renderBatchToolbar();
-            renderTagEditor(detectCurrentPersona() || currentPersonaAvatar);
-            toastr.success(pt('batchDeleted', { count: deleted }));
-        }
-        if (failed.length > 0) {
-            toastr.error(pt('batchDeleteFailed', { count: failed.length, names: failed.join(pt('listSeparator')) }));
+            if (failed.length > 0) {
+                toastr.error(pt('batchDeleteFailed', { count: failed.length, names: failed.join(pt('listSeparator')) }));
+            }
+        } finally {
+            isBatchDeleting = false;
+            $('.persona-batch-btn-danger').removeClass('persona-batch-btn-disabled');
         }
     }
 
@@ -2492,7 +2629,6 @@ jQuery(async () => {
 
         getSettings();
         await Promise.all([loadLocale(), refreshServerAvatars()]);
-        purgeOrphanedSTEntries();
         purgeOrphanedEntries();
         purgeOrphanedOrders();
         setupBackupRestoreHooks();
@@ -2655,7 +2791,6 @@ jQuery(async () => {
             if (deleteCleanupTimer) clearTimeout(deleteCleanupTimer);
             deleteCleanupTimer = setTimeout(async () => {
                 await refreshServerAvatars();
-                purgeOrphanedSTEntries();
                 purgeOrphanedEntries();
                 applyFiltersAndRender();
                 renderFilterArea();
@@ -2669,7 +2804,6 @@ jQuery(async () => {
         $(document).on('click', '#persona-management-button .drawer-toggle', () => {
             setTimeout(async () => {
                 await refreshServerAvatars();
-                purgeOrphanedSTEntries();
                 purgeOrphanedEntries();
                 if (!$('#persona-tags-editor-section').length) {
                     injectTagEditor();
